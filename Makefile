@@ -11,12 +11,12 @@ export PYTHONPATH = src
 
 help:
 	@echo "Available targets:"
-	@echo " make help  - Show available targets"
-	@echo " make all   - Run the full workflow"
+	@echo " make help - Show available targets"
+	@echo " make all - Run the full workflow"
 	@echo " make clean - Remove build artifacts"
-	@echo " make ruff  - Lint code"
+	@echo " make ruff - Lint code"
 	@echo " make build - Build release archive"
-	@echo " make run   - Run the application"
+	@echo " make run - Run the application"
 
 all:
 	@$(MAKE) --no-print-directory clean

@@ -1,11 +1,13 @@
 altgraph==0.17.5
-certifi==2026.7.22
-charset-normalizer==3.5.1
-idna==3.19
+brotli==1.2.1
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.20
 mutagen==1.48.1
 nodeenv==1.10.0
 packaging==26.3
 pillow==12.3.0
+pycryptodomex==3.24.2
 pyinstaller==6.22.2
 pyinstaller-hooks-contrib==2026.6
 pyqt5==5.15.11
@@ -17,5 +19,7 @@ requests==2.34.2
 ruff==0.16.3
 setuptools==84.0.0
 typing-extensions==4.16.0
-urllib3==2.7.0
-yt-dlp==2026.8.19
+urllib3==2.8.0
+websockets==17.4
+yt-dlp==2026.11.23
+yt-dlp-ejs==0.8.0
