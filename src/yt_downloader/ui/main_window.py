@@ -1,7 +1,8 @@
 import os
 import shutil
 
-from PyQt5.QtCore import QDir, QThread
+from PyQt5.QtCore import QDir, QThread, QUrl
+from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QFileSystemModel,
@@ -13,13 +14,19 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QSizePolicy,
     QTreeView,
     QVBoxLayout,
     QWidget,
 )
 
 from yt_downloader.core.downloader import DownloadWorker
-from yt_downloader.core.metadata import write_metadata
+from yt_downloader.core.lookup import ReleaseLookupWorker
+from yt_downloader.core.metadata import write_metadata, write_release_metadata
+from yt_downloader.core.musicbrainz import (
+    browser_search_url,
+    parse_release_reference,
+)
 from yt_downloader.utils.filename import to_snake
 
 
@@ -27,11 +34,14 @@ class DownloaderApp(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Media Downloader")
-        self.setGeometry(200, 200, 500, 650)
+        self.setGeometry(200, 200, 500, 700)
         self.temp_filepath = None
         self.selected_save_dir = None
         self.file_extension = None
         self.download_completed = False
+        self.active_release_link = None
+        self.lookup_thread = None
+        self.lookup_worker = None
         self.init_ui()
 
     def init_ui(self):
@@ -66,16 +76,36 @@ class DownloaderApp(QWidget):
         self.metadata_group = QGroupBox("Step 2: Metadata")
         metadata_layout = QVBoxLayout()
 
-        self.title_label = QLabel("Title:")
-        metadata_layout.addWidget(self.title_label)
+        self.metadata_content = QWidget()
+        fields_layout = QVBoxLayout(self.metadata_content)
+        fields_layout.setContentsMargins(0, 0, 0, 0)
+        fields_layout.addWidget(QLabel("Song name:"))
         self.title_input = QLineEdit()
-        metadata_layout.addWidget(self.title_input)
-
-        self.artist_label = QLabel("Artist:")
-        metadata_layout.addWidget(self.artist_label)
+        fields_layout.addWidget(self.title_input)
+        fields_layout.addWidget(QLabel("Artist:"))
         self.artist_input = QLineEdit()
-        metadata_layout.addWidget(self.artist_input)
+        fields_layout.addWidget(self.artist_input)
+        fields_layout.addWidget(QLabel("MusicBrainz (Optional):"))
+        self.musicbrainz_input = QLineEdit()
+        self.musicbrainz_input.setPlaceholderText(
+            "https://musicbrainz.org/release/..."
+        )
+        fields_layout.addWidget(self.musicbrainz_input)
+
+        lookup_layout = QHBoxLayout()
+        self.browser_lookup_button = QPushButton("Lookup in Browser")
+        self.accept_button = QPushButton("Accept")
+        self.accept_button.setEnabled(False)
+        lookup_layout.addWidget(self.browser_lookup_button)
+        lookup_layout.addWidget(self.accept_button)
+        lookup_layout.addStretch()
+        fields_layout.addLayout(lookup_layout)
+
+        metadata_layout.addWidget(self.metadata_content)
         self.metadata_group.setLayout(metadata_layout)
+        self.metadata_group.setSizePolicy(
+            QSizePolicy.Preferred, QSizePolicy.Maximum
+        )
 
         self.save_group = QGroupBox("Step 3: Saving")
         save_layout = QVBoxLayout()
@@ -109,7 +139,7 @@ class DownloaderApp(QWidget):
         main_layout = QVBoxLayout()
         main_layout.addWidget(download_group)
         main_layout.addWidget(self.metadata_group)
-        main_layout.addWidget(self.save_group)
+        main_layout.addWidget(self.save_group, 1)
         self.status_label = QLabel("Status: Ready")
         main_layout.addWidget(self.status_label)
         self.setLayout(main_layout)
@@ -121,6 +151,10 @@ class DownloaderApp(QWidget):
         self.dir_tree.clicked.connect(self.on_folder_selected)
         self.save_button.clicked.connect(self.save_file)
         self.create_folder_button.clicked.connect(self.create_folder)
+        self.browser_lookup_button.clicked.connect(self.open_browser_lookup)
+        self.accept_button.clicked.connect(self.accept_musicbrainz)
+        self.musicbrainz_input.textChanged.connect(self.update_accept_state)
+        self.musicbrainz_input.returnPressed.connect(self.accept_musicbrainz)
         self.title_input.textChanged.connect(self.update_suggested_filename)
         self.audio_radio.toggled.connect(self.update_audio_fields_visibility)
         self.video_radio.toggled.connect(self.update_audio_fields_visibility)
@@ -128,10 +162,112 @@ class DownloaderApp(QWidget):
 
     def update_audio_fields_visibility(self):
         visible = self.audio_radio.isChecked() and self.download_completed
-        self.title_label.setVisible(visible)
-        self.title_input.setVisible(visible)
-        self.artist_label.setVisible(visible)
-        self.artist_input.setVisible(visible)
+        self.metadata_content.setVisible(visible)
+
+    def current_query(self):
+        return (self.title_input.text().strip(), self.artist_input.text().strip())
+
+    def update_accept_state(self):
+        try:
+            parse_release_reference(self.musicbrainz_input.text())
+        except ValueError:
+            valid = False
+        else:
+            valid = True
+        self.accept_button.setEnabled(valid and self.lookup_thread is None)
+
+    def open_browser_lookup(self):
+        title, artist = self.current_query()
+        if not title and not artist:
+            self.status_label.setText("Status: Enter a song name or artist first.")
+            return
+        QDesktopServices.openUrl(QUrl(browser_search_url(title, artist)))
+        self.status_label.setText(
+            "Status: Open a release from the matching recording, "
+            "then paste its link."
+        )
+
+    def accept_musicbrainz(self):
+        if self.lookup_thread is not None:
+            return
+
+        try:
+            mbid = parse_release_reference(self.musicbrainz_input.text())
+        except ValueError as error:
+            self.status_label.setText(f"Status: {error}")
+            self.update_accept_state()
+            return
+
+        song_title = self.title_input.text().strip()
+        if not song_title:
+            self.status_label.setText(
+                "Status: Enter a song name to match the track in that release."
+            )
+            return
+
+        self.active_release_link = mbid
+        self.accept_button.setEnabled(False)
+        self.browser_lookup_button.setEnabled(False)
+        self.status_label.setText("Status: Fetching release from MusicBrainz...")
+        self.start_lookup_worker(ReleaseLookupWorker(mbid, song_title))
+
+    def start_lookup_worker(self, worker):
+        self.lookup_thread = QThread()
+        self.lookup_worker = worker
+        self.lookup_worker.moveToThread(self.lookup_thread)
+        self.lookup_thread.started.connect(self.lookup_worker.run)
+        self.lookup_worker.finished.connect(self.on_release_fetched)
+        self.lookup_worker.error.connect(self.on_release_error)
+        self.lookup_worker.finished.connect(self.lookup_thread.quit)
+        self.lookup_worker.finished.connect(self.lookup_worker.deleteLater)
+        self.lookup_worker.error.connect(self.lookup_thread.quit)
+        self.lookup_worker.error.connect(self.lookup_worker.deleteLater)
+        self.lookup_thread.finished.connect(self.on_lookup_thread_finished)
+        self.lookup_thread.finished.connect(self.lookup_thread.deleteLater)
+        self.lookup_thread.start()
+
+    def on_release_fetched(self, result):
+        if (
+            self.active_release_link is None
+            or not self.download_completed
+            or not self.temp_filepath
+        ):
+            return
+
+        tags = result.get("tags") or {}
+        cover = result.get("cover")
+        try:
+            write_release_metadata(self.temp_filepath, tags, cover)
+        except Exception as error:
+            self.active_release_link = None
+            self.status_label.setText(f"Status: Could not write tags: {error}")
+            return
+
+        if tags.get("title"):
+            self.title_input.setText(tags["title"])
+        if tags.get("artist"):
+            self.artist_input.setText(tags["artist"])
+        self.active_release_link = None
+        if cover:
+            self.status_label.setText(
+                "Status: Tags and cover applied. Save to finish."
+            )
+        else:
+            self.status_label.setText(
+                "Status: Tags applied, but cover art was not available. Save to finish."
+            )
+
+    def on_release_error(self, error_message):
+        if self.active_release_link is None or not self.download_completed:
+            return
+        self.active_release_link = None
+        self.status_label.setText(f"Status: {error_message}")
+
+    def on_lookup_thread_finished(self):
+        self.lookup_thread = None
+        self.lookup_worker = None
+        self.browser_lookup_button.setEnabled(True)
+        self.update_accept_state()
 
     def start_download(self):
         video_url = self.url_input.text()
@@ -140,6 +276,7 @@ class DownloaderApp(QWidget):
 
         download_type = "audio" if self.audio_radio.isChecked() else "video"
         self.download_completed = False
+        self.active_release_link = None
         self.update_audio_fields_visibility()
         self.download_button.setEnabled(False)
         self.metadata_group.setEnabled(False)
@@ -166,8 +303,11 @@ class DownloaderApp(QWidget):
         self.temp_filepath = temp_filepath
         self.download_completed = True
         self.file_extension = os.path.splitext(suggested_filename)[1]
+        self.active_release_link = None
         self.title_input.setText(title)
         self.artist_input.setText(artist)
+        self.musicbrainz_input.clear()
+        self.update_accept_state()
         self.update_audio_fields_visibility()
         self.status_label.setText("Status: Download Complete! Edit details and save.")
         self.metadata_group.setEnabled(True)
@@ -267,6 +407,9 @@ class DownloaderApp(QWidget):
         self.save_group.setEnabled(False)
         self.title_input.clear()
         self.artist_input.clear()
+        self.musicbrainz_input.clear()
+        self.active_release_link = None
+        self.update_accept_state()
         self.filename_input.clear()
         self.file_extension = None
         self.download_completed = False
