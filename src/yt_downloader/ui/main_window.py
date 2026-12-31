@@ -1,7 +1,8 @@
+import logging
 import os
 import shutil
 
-from PyQt5.QtCore import QDir, QThread, QUrl
+from PyQt5.QtCore import QDir, QModelIndex, QThread, QUrl
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QButtonGroup,
@@ -28,6 +29,8 @@ from yt_downloader.core.musicbrainz import (
     parse_release_reference,
 )
 from yt_downloader.utils.filename import to_snake
+
+logger = logging.getLogger("save")
 
 
 class DownloaderApp(QWidget):
@@ -239,10 +242,15 @@ class DownloaderApp(QWidget):
         try:
             write_release_metadata(self.temp_filepath, tags, cover)
         except Exception as error:
+            logger.error("Could not write tags: %s", error)
             self.active_release_link = None
             self.status_label.setText(f"Status: Could not write tags: {error}")
             return
 
+        logger.info(
+            "Wrote MusicBrainz tags to %s",
+            os.path.basename(self.temp_filepath),
+        )
         if tags.get("title"):
             self.title_input.setText(tags["title"])
         if tags.get("artist"):
@@ -356,6 +364,7 @@ class DownloaderApp(QWidget):
             try:
                 write_metadata(self.temp_filepath, title, artist)
             except Exception as e:
+                logger.warning("Could not write tags: %s", e)
                 QMessageBox.warning(
                     self,
                     "Metadata Warning",
@@ -380,12 +389,15 @@ class DownloaderApp(QWidget):
             if reply != QMessageBox.Yes:
                 return
 
+        logger.info("Saving to %s", destination_path)
         try:
             shutil.move(self.temp_filepath, destination_path)
+            logger.info("Saved %s", destination_path)
             QMessageBox.information(
                 self, "Success", f"Media saved to:\n{destination_path}"
             )
         except Exception as e:
+            logger.error("Could not save %s: %s", destination_path, e)
             QMessageBox.critical(self, "Error", f"Could not move file: {e}")
             return
 
@@ -411,6 +423,11 @@ class DownloaderApp(QWidget):
         self.active_release_link = None
         self.update_accept_state()
         self.filename_input.clear()
+        self.dir_tree.clearSelection()
+        self.dir_tree.setCurrentIndex(QModelIndex())
+        self.dir_tree.collapseAll()
+        self.dir_tree.setRootIndex(self.fs_model.index(QDir.homePath()))
+        self.dir_tree.scrollToTop()
         self.file_extension = None
         self.download_completed = False
         self.update_audio_fields_visibility()

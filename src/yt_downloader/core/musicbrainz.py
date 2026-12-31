@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import unicodedata
 from time import sleep
@@ -33,6 +34,7 @@ RELATION_FIELDS = {
     "remixer": "remixer",
     "conductor": "conductor",
 }
+logger = logging.getLogger("musicbrainz")
 
 
 def _escape_term(value):
@@ -309,7 +311,13 @@ def _open_url(request, timeout):
             return urlopen(request, timeout=timeout)
         except HTTPError as error:
             if error.code in BUSY_STATUSES and attempt < len(RETRY_DELAYS):
-                sleep(RETRY_DELAYS[attempt])
+                delay = RETRY_DELAYS[attempt]
+                logger.warning(
+                    "MusicBrainz returned %s, retrying in %ss",
+                    error.code,
+                    delay,
+                )
+                sleep(delay)
                 continue
             raise
 
@@ -324,13 +332,16 @@ def _request_json(url, timeout):
             return json.loads(response.read())
     except HTTPError as error:
         if error.code in BUSY_STATUSES:
+            logger.error("MusicBrainz is busy after retries")
             raise RuntimeError(
                 "MusicBrainz is busy. Try again later."
             ) from error
+        logger.error("MusicBrainz request failed: %s", error)
         raise RuntimeError(
             "MusicBrainz lookup failed. Please try again later."
         ) from error
     except (OSError, ValueError) as error:
+        logger.error("MusicBrainz request failed: %s", error)
         raise RuntimeError(
             "MusicBrainz lookup failed. Please try again later."
         ) from error
@@ -369,7 +380,8 @@ def _fetch_cover(release, timeout):
         with _open_url(request, timeout) as response:
             data = response.read()
             content_type = response.headers.get("Content-Type", "")
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
+        logger.warning("Could not download cover art: %s", error)
         return None
     if not data:
         return None
@@ -378,10 +390,29 @@ def _fetch_cover(release, timeout):
 
 def fetch_release(reference, song_title, timeout=10):
     mbid = parse_release_reference(reference)
+    logger.info("Fetching release %s", mbid)
     params = {"inc": RELEASE_INCLUDES, "fmt": "json"}
     url = f"{RELEASE_ENDPOINT}{mbid}?{urlencode(params)}"
     release = _request_json(url, timeout)
-    return {
-        "tags": extract_release_metadata(release, song_title),
-        "cover": _fetch_cover(release, timeout),
-    }
+    try:
+        tags = extract_release_metadata(release, song_title)
+    except ValueError as error:
+        logger.error("%s", error)
+        raise
+    logger.info(
+        "Matched track: %s - %s",
+        tags.get("artist", ""),
+        tags.get("title", song_title),
+    )
+    if tags.get("album"):
+        logger.info("Release: %s", tags["album"])
+    cover = _fetch_cover(release, timeout)
+    if cover:
+        logger.info(
+            "Downloaded cover art (%s, %s bytes)",
+            cover["mime"],
+            len(cover["data"]),
+        )
+    else:
+        logger.warning("No cover art available")
+    return {"tags": tags, "cover": cover}
